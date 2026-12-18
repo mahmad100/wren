@@ -2,7 +2,8 @@
 // the Kokoro model needs WebGPU and audio playback, which the service worker doesn't have.
 // It turns sentences into audio on this computer, plays them, and reads ahead a few sentences
 // so playback doesn't stall.
-import { KokoroTTS, env } from './kokoro.bundle.js';
+import { KokoroTTS, env, ort, ESpeakNg, pinyin, phonemize } from './kokoro.bundle.js';
+import { LANG_VOICES, createLangVoices, toWav } from './langs.js';
 
 const MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 const CACHE_LIMIT = 40;
@@ -24,10 +25,65 @@ function emit(id, ev) {
   chrome.runtime.sendMessage({ type: 'aiEvent', id, ev }).catch(() => {});
 }
 
+// If Chrome's graphics process crashes, the model never answers again, and gives no error. So watch
+// the graphics device it uses: once that's lost, work fails at once, and the reader asks for a fresh
+// engine (see 'error' in content.js). The time limit is a backstop for any other kind of hang.
+const CLIP_TIMEOUT = 45000; // less than the reader's own 60 s wait
+let deviceLost = null; // a promise that rejects when the device is lost
+function watchDevice(device) {
+  deviceLost = device.lost.then((info) => { throw new Error(`WebGPU device lost: ${info.message || info.reason}`); });
+  deviceLost.catch(() => {}); // seen by whoever is waiting on it
+}
+
+function makeClip(work) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('WebGPU stopped responding')), CLIP_TIMEOUT);
+  });
+  return Promise.race([deviceLost, timeout, work].filter(Boolean)).finally(() => clearTimeout(timer));
+}
+
+// The voices for other languages. espeak-ng starts anew for each sentence, so its code is compiled once.
+let espeakCode = null;
+const langVoices = createLangVoices({
+  ort, pinyin,
+  espeak: (options) => ESpeakNg({
+    ...options,
+    instantiateWasm(imports, done) {
+      espeakCode ??= WebAssembly.compileStreaming(fetch(new URL('./espeak-ng.wasm', import.meta.url)));
+      espeakCode.then((code) => WebAssembly.instantiate(code, imports)).then(done);
+      return {};
+    },
+  }),
+  phonemizeEnglish: async (text) => (await phonemize(text, 'en-us')).join(' '),
+  getKokoro: () => loadModel(current),
+  onProgress: (message) => emit(current, { type: 'progress', message }),
+});
+
+async function makeLangClip(text, voice) {
+  await langVoices.load(voice);
+  // Korean runs on the graphics chip too, without the English model having been loaded.
+  const device = !deviceLost && ort.env.webgpu?.device;
+  if (device) watchDevice(await device);
+  const clip = await makeClip(langVoices.generate(text, voice));
+  return { blob: toWav(clip), duration: clip.samples.length / clip.rate };
+}
+
+async function makeEnglishClip(text, voice, id) {
+  const tts = await loadModel(id);
+  const audio = await makeClip(tts.generate(text, { voice }));
+  return { blob: audio.toBlob(), duration: audio.audio.length / audio.sampling_rate };
+}
+
 function loadModel(id) {
   if (!ttsPromise) {
     ttsPromise = (async () => {
-      const adapter = navigator.gpu && (await navigator.gpu.requestAdapter().catch(() => null));
+      // Just after Chrome's graphics process restarts, it can take a moment to be available again.
+      let adapter = null;
+      for (let i = 0; navigator.gpu && !adapter && i < 3; i++) {
+        if (i) await new Promise((r) => setTimeout(r, 700));
+        adapter = await navigator.gpu.requestAdapter().catch(() => null);
+      }
       if (!adapter) throw new Error('AI voices need WebGPU, which this computer or browser does not support.');
       let lastPct = -1;
       const tts = await KokoroTTS.from_pretrained(MODEL_ID, {
@@ -42,8 +98,9 @@ function loadModel(id) {
           emit(current ?? id, { type: 'progress', message: `Loading AI voice ${pct}%` });
         },
       });
+      watchDevice(await env.backends.onnx.webgpu.device);
       emit(current ?? id, { type: 'progress', message: 'Warming up AI voice…' });
-      await tts.generate('Ready.', { voice: 'af_heart' }); // compiles the GPU shaders once
+      await Promise.race([deviceLost, tts.generate('Ready.', { voice: 'af_heart' })]); // compiles the GPU shaders once
       return tts;
     })();
     ttsPromise.catch(() => { ttsPromise = null; });
@@ -91,10 +148,9 @@ async function generateNext() {
     const entry = waiting.shift();
     entry.started = true;
     try {
-      const tts = await loadModel(entry.id);
-      const audio = await tts.generate(entry.text, { voice: entry.voice });
-      entry.url = URL.createObjectURL(audio.toBlob());
-      entry.resolve({ url: entry.url, duration: audio.audio.length / audio.sampling_rate });
+      const { blob, duration } = await (LANG_VOICES[entry.voice] ? makeLangClip : makeEnglishClip)(entry.text, entry.voice, entry.id);
+      entry.url = URL.createObjectURL(blob);
+      entry.resolve({ url: entry.url, duration });
     } catch (err) {
       entry.reject(err);
     }

@@ -100,14 +100,24 @@ Equations are read aloud instead of skipped, for example *E = mc²* becomes "E e
 
 ## Natural AI voices
 
-The voice menu's first group, **Natural AI voices**, uses [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M), an open-source speech model that runs on your own computer. It's free, private (text never leaves your machine), and works offline after setup.
+The voice menu's first groups, **Natural AI voices**, use open-source speech models that run on your own computer. Most are [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M). It's free, private (text never leaves your machine), and works offline after setup.
 
 - **First use:** downloads the model once (~330 MB). The player bar shows "Loading AI voice …%".
 - **After that:** it loads from Chrome's cache, and speech starts a few seconds after you press play.
 - **Read-ahead:** the next few sentences are prepared while the current one plays, so there are no pauses between sentences.
 - **Starting somewhere new:** each clip takes about a second to make, however short. So where you're likely to start is prepared before you click: the word under a resting pointer, a paragraph whose play button has appeared, or the spot you press the mouse on. And a sentence that wasn't prepared ahead has its first few words, up to a comma or similar, spoken as their own short clip, with the rest made while they play.
-- **Requirements:** a graphics chip with WebGPU (most laptops from the last few years). Without it, the reader switches to a built-in voice and says "AI voices unsupported here".
-- **Language:** English only (US and UK accents).
+- **Requirements:** a graphics chip with WebGPU (most laptops from the last few years). If the graphics chip stops responding (Chrome's graphics process can crash and restart), Wren restarts the AI voice once by itself. If that fails too, it switches to a built-in voice; pick an AI voice from the list to try again. If it says "Restart Chrome to use AI voices", Chrome has stopped using the graphics chip, and only a full restart (`chrome://restart`) brings it back. If that doesn't help, check that *Use graphics acceleration when available* is on in `chrome://settings/system`.
+- **Languages:** English (US and UK), Spanish, Chinese, Korean and Persian. Wren works out the language from the text and picks a voice for it; the voice you choose is remembered for that language.
+
+  | Language | Voices | Model | Extra download |
+  | --- | --- | --- | --- |
+  | Spanish | Dora, Alex | Kokoro | none |
+  | Chinese (Mandarin) | Xiaobei, Yunxi, Yunjian | Kokoro | none |
+  | Chinese (Mandarin) | Chaowen | Piper | 63 MB |
+  | Korean | Seoyeon, Minjun, Jihoon | Kitten TTS 2 Mini | 83 MB |
+  | Persian | Amir, Ganji, Reza | Piper | 63 MB each |
+
+  The Piper voices don't need a graphics chip.
 - **Memory:** about 300 MB while in use. It's freed after 10 minutes without AI-voice reading.
 
 ## How it works
@@ -120,6 +130,7 @@ The voice menu's first group, **Natural AI voices**, uses [Kokoro](https://huggi
 - `math-speech.js` turns equations (MathML) and math symbols into spoken English. It is injected just before `content.js`, which keeps two versions of the text: what's spoken, and where each part sits on the page, so an equation spoken as several words is highlighted as one unit.
 - `wren-mark.js` draws the three logos and holds the five color palettes. The logo moves slowly while reading, on the player bar (in a circle) and in the toolbar icon (a rounded square). `background.js` sets the toolbar icon to the chosen logo. The PNG icons in `icons/` are Soundtail in Ember; after changing the drawing, run `node icons/build.mjs` to remake them with Chrome.
 - `offscreen/` holds the AI voice engine: a hidden extension page (`offscreen.js`) that runs Kokoro on the GPU and plays the audio. It makes one clip at a time: what the reader is waiting to hear goes first, then a guess at where you'll start next (only the latest guess is kept), then read-ahead. `kokoro.bundle.js` and `ort/` are generated files; don't edit them by hand.
+- `offscreen/langs.js` makes the voices for other languages. eSpeak NG turns Spanish, Korean and Persian into speech sounds, and pinyin-pro gives the pronunciation of Chinese. Chinese words, written without spaces, are found with `Intl.Segmenter` for the word highlight and click to read. `espeak-ng.wasm` is copied in by the build.
 - `library/` is the library page. `store.js` keeps documents in IndexedDB (the file, its text, and your place). `convert.js` turns a file into headings and paragraphs: PDFs with PDF.js, rebuilding lines and paragraphs from the position and size of each piece of text, and Word files with Mammoth. Only plain text markup is kept. `pages.js` shows the real pages: for a PDF it draws the pages on or near the screen with PDF.js and lays the text from `convert.js` over them (each run of text stretched to its width on the page, sized with a `--k` zoom that fits the window); for Word it uses docx-preview, and marks paragraphs in heading styles with `role="heading"` for the page map. The page then loads `content.js` itself, so documents are read by the same reader as web pages. `vendor/` holds PDF.js, Mammoth, JSZip and docx-preview, copied in by the build; don't edit them by hand.
 
 ### Rebuilding the bundled code
@@ -138,12 +149,15 @@ The same build copies PDF.js, Mammoth, JSZip and docx-preview into `library/vend
 
 `node test/library.mjs`, run in the same folder, loads Wren into a hidden Chrome and tries the library: adding a PDF and a Word file, showing them as pages and as text (the PDF's text and highlight sitting on its drawn words), reading with a built-in voice, pause and resume, remembering the place, and the toolbar icon on a web page, a PDF tab and the library tab. `node test/try.mjs <file>` prints the headings and paragraphs Wren makes of a PDF or Word file, for tuning `convert.js`.
 
+For the AI voices (these open a visible, muted Chrome and use the graphics chip, except `ai-recover.mjs`): `langs-chrome.mjs` reads a page in each language and has Whisper write down what it hears, `wiki-chrome.mjs` reads the start of a real Wikipedia article in each, `ai-gpu.mjs` crashes the graphics process while reading, and `ai-recover.mjs` runs with no graphics chip. How to run each is at the top of the file.
+
 ## Known limits (v0.9)
 
 - **Can't run on:** `chrome://` pages or the Chrome Web Store. Google Docs draws its text in a way the extension can't read yet.
 - **PDFs:** words inside figures and tables are read as they come, and a figure in the middle of a paragraph splits it. On the pages, the highlight follows each run of text stretched to its width, so on some fonts it can sit a little off a word's edges. Pages turned sideways aren't laid out right. Equations come out as loose symbols. A real hyphen at a line end is lost from the reading ("sequence-aligned" is read "sequencealigned"). Scanned PDFs (pictures of pages) have no text to read. A PDF on this computer opened in a tab (`file://`) needs *Allow access to file URLs* switched on for Wren in `chrome://extensions`; or just drop the file into the library.
 - **Word pages:** laid out by docx-preview, which is close to Word but not exact: page breaks fall where Word last saved them, and fonts that aren't on this computer are swapped for similar ones. Table cells are read one by one.
 - **Word:** .docx only (save old .doc files as .docx). Equations written with Word's equation editor are left out.
+- **Other languages:** Persian leaves out most short vowels in writing, so some words are mispronounced, and the linking "-e" between words is often missed. All the Persian voices are male. Chaowen skips English words in Chinese text; the other Chinese voices say them. Symbols and equations are still named in English.
 - **Speed limits:** Google voices top out around 2× speed. Windows voices go faster.
 - **Math:** matrices and multi-line derivations are read row by row, and very long equations can be hard to follow by ear. Equation boxes don't follow equations inside separately scrolling areas.
 - **AI voice after a jump:** if a clip is already being made, it finishes first (up to about 1–2 s). A click with no pause on the word first, on a sentence with no comma near its start, waits about 1 s.

@@ -43,6 +43,7 @@
   // Remembered between pages (chrome.storage.sync). Changed in the Options panel.
   const DEFAULT_SETTINGS = {
     rate: 1, voiceName: null,
+    langVoices: {},           // the voice last picked for each language, e.g. { ko: 'AI: Minjun (Korean, male)' }
     clickToRead: true,        // click any text to read from that word
     selectionButton: true,    // a play button next to selected text, which reads just that text
     paragraphButtons: false,  // a play button beside the paragraph under the pointer
@@ -82,6 +83,8 @@
     clipDuration: 0,  // AI voices: the clip's length in seconds
     gen: 0,           // bumped on every speak/stop so stale engine events are ignored
     voices: null,
+    lang: null,       // the language of the text ('en', 'ko'), once it's been detected
+    voicePick: null,  // the voice picked while on this text, used whatever its language
     voiceKey: 'default',
     startedAt: 0,
     sawWord: false,
@@ -303,6 +306,43 @@
     return model.segs.find((s) => !precedes(s))?.start ?? model.text.length;
   }
 
+  // Chinese and Japanese are written without spaces, so their words are found by dictionary.
+  const NO_SPACES = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+  let wordSegmenter = null;
+
+  // [start, end] of each word, with any punctuation beside it.
+  function wordsIn(text) {
+    const words = [];
+    const re = /\S+/g;
+    for (let m; (m = re.exec(text));) {
+      if (!NO_SPACES.test(m[0])) {
+        words.push([m.index, m.index + m[0].length]);
+        continue;
+      }
+      wordSegmenter ||= new Intl.Segmenter('zh', { granularity: 'word' });
+      let open = null; // an opening quote or bracket waiting for its word
+      const first = words.length;
+      for (const { index, segment, isWordLike } of wordSegmenter.segment(m[0])) {
+        const start = m.index + index;
+        if (isWordLike) {
+          words.push([open ?? start, start + segment.length]);
+          open = null;
+        } else if (/[\p{Ps}\p{Pi}]/u.test(segment) || words.length === first) open ??= start;
+        else words[words.length - 1][1] = start + segment.length;
+      }
+    }
+    return words;
+  }
+
+  // Where the word at `off` starts, no earlier than `min`.
+  function wordStart(text, off, min) {
+    let start = off;
+    while (start > min && /\S/.test(text[start - 1])) start--;
+    if (!NO_SPACES.test(text.slice(start, off + 1))) return start;
+    const word = wordsIn(text.slice(start, off + 20)).find(([, e]) => start + e > off);
+    return word ? start + word[0] : off;
+  }
+
   function sentenceSegmenter() {
     if (!segmenter) {
       try {
@@ -319,11 +359,16 @@
     while (start < end && /\s/.test(t[start])) start++;
     while (end > start && /\s/.test(t[end - 1])) end--;
     if (start === end || !/[\p{L}\p{N}]/u.test(t.slice(start, end))) return;
-    if (end - start > MAX_CHUNK) {
-      const slice = t.slice(start, start + MAX_CHUNK);
-      let cut = Math.max(slice.lastIndexOf(', '), slice.lastIndexOf('; '), slice.lastIndexOf(': '),
+    // A Chinese or Korean character is a whole syllable, so those take fewer to say as much.
+    const whole = t.slice(start, end);
+    const max = NO_SPACES.test(whole) ? 70 : /\p{Script=Hangul}/u.test(whole) ? 110 : MAX_CHUNK;
+    if (end - start > max) {
+      const slice = t.slice(start, start + max);
+      let cut = Math.max(...[...'，、；：،؛'].map((c) => slice.lastIndexOf(c)),
+        slice.lastIndexOf(', '), slice.lastIndexOf('; '), slice.lastIndexOf(': '),
         slice.lastIndexOf(' – '), slice.lastIndexOf(' — '));
-      if (cut < 80) cut = slice.lastIndexOf(' ');
+      if (cut < max * 0.36) cut = slice.lastIndexOf(' ');
+      if (cut <= 0 && NO_SPACES.test(slice)) cut = wordStart(t, start + max, start) - start - 1;
       if (cut > 0) {
         const mid = start + cut + 1;
         pushChunks(out, model, start, mid);
@@ -761,13 +806,42 @@
     return (state.voices || []).filter((v) => !(state.aiUnavailable && v.engine === 'ai'));
   }
 
+  const voiceLang = (v) => v.lang.toLowerCase().slice(0, 2);
+
+  // The voice picked on this page, or else the one last picked for its language. A voice for
+  // another language is only used when there's none for this one.
   function currentVoice() {
     const voices = usableVoices();
-    return voices.find((v) => v.voiceName === settings.voiceName) || pickDefaultVoice(voices);
+    const named = (name) => name && voices.find((v) => v.voiceName === name);
+    const lang = pageLang();
+    const last = named(settings.voiceName);
+    return named(state.voicePick) || named(settings.langVoices[lang]) ||
+      (last && (voiceLang(last) === lang || !voices.some((v) => voiceLang(v) === lang)) ? last : pickDefaultVoice(voices));
+  }
+
+  // Find the language from the text itself: pages often don't say, or say the wrong one, and the
+  // library's own page is in English whatever the document.
+  async function detectLanguage() {
+    let sample = '';
+    for (const item of state.queue) {
+      sample += `${item.text} `;
+      if (sample.length > 2000) break;
+    }
+    let lang = null;
+    try {
+      const { languages } = await chrome.i18n.detectLanguage(sample);
+      const top = languages.reduce((a, b) => (b.percentage > (a?.percentage || 0) ? b : a), null);
+      if (top?.percentage >= 50 && top.language !== 'und') lang = top.language.toLowerCase().slice(0, 2);
+    } catch {
+      // Go by what the page says.
+    }
+    if (lang !== state.lang) state.voicePick = null;
+    state.lang = lang;
+    populateVoices();
   }
 
   function pageLang() {
-    return (document.documentElement.lang || navigator.language || 'en').toLowerCase().slice(0, 2);
+    return state.lang || (document.documentElement.lang || navigator.language || 'en').toLowerCase().slice(0, 2);
   }
 
   function pickDefaultVoice(voices) {
@@ -803,11 +877,9 @@
   function firstPieceEnd(item, start, end) {
     if (equationsIn(item, start, end).length) return end;
     const text = item.text.slice(start - item.start, end - item.start);
-    const re = /\S+/g;
-    const words = [];
-    for (let m; (m = re.exec(text));) words.push([m.index, m[0]]);
+    const words = wordsIn(text).map(([s, e]) => [s, text.slice(s, e)]);
     for (let w = PIECE_MIN_WORDS - 1; w < Math.min(PIECE_MAX_WORDS, words.length - PIECE_MIN_WORDS); w++) {
-      if (/[,;:—–]$/.test(words[w][1])) return start + words[w + 1][0];
+      if (/[,;:—–，、；：،؛]$/.test(words[w][1])) return start + words[w + 1][0];
     }
     return end;
   }
@@ -843,7 +915,7 @@
     const base = state.queue[idx];
     const t = base.model.text;
     let off = modelOffset(base.model, node, offset);
-    while (off > base.start && /\S/.test(t[off - 1])) off--;
+    off = wordStart(t, off, base.start);
     prepareFrom(idx, off);
   }
 
@@ -890,7 +962,9 @@
     state.readAhead = isAI ? state.queue.slice(state.idx + 1, state.idx + 4) : [];
     const upcoming = isAI ? state.readAhead.map((q) => q.text) : undefined;
     if (item.restOf) upcoming.unshift(slice(cut, end));
-    send({ type: 'speak', id, text: item.text, rate: settings.rate, voiceName: voice?.voiceName, lang: voice?.lang, upcoming });
+    send({ type: 'speak', id, text: item.text, rate: settings.rate, voiceName: voice?.voiceName, lang: voice?.lang, upcoming,
+      fresh: isAI && state.aiFresh });
+    if (isAI) state.aiFresh = false;
 
     armWatchdog(id, isAI ? 60000 : (item.text.length / (5 * settings.rate) + 10) * 1000);
     updateUI();
@@ -910,6 +984,7 @@
         state.startedAt = performance.now();
         state.clipDuration = ev.duration || 0;
         state.errors = 0;
+        if (state.voiceKey.startsWith('AI: ')) state.aiRetried = false;
         updateUI();
         if (ev.duration) {
           // AI voice: the exact clip length is known, so pace the word highlight to it.
@@ -964,12 +1039,24 @@
         break;
       case 'error':
         console.warn('[Wren] speech error:', ev.errorMessage);
-        if (/webgpu/i.test(ev.errorMessage || '')) {
-          // No GPU support for AI voices here: fall back to a built-in voice.
-          state.aiUnavailable = true;
-          populateVoices();
+        if (state.voiceKey.startsWith('AI: ') && !state.aiRetried) {
+          // Chrome's graphics process can crash and restart, which breaks a loaded AI voice for
+          // good. Start the voice engine afresh once before giving up on it.
+          state.aiRetried = true;
+          state.aiFresh = true;
           speakCurrent();
-          setStatus('AI voices unsupported here');
+          setStatus('Restarting AI voice…');
+          return;
+        }
+        if (/webgpu/i.test(ev.errorMessage || '')) {
+          // The graphics chip can't be used now: fall back to a built-in voice. The AI voices stay
+          // in the list, and picking one tries again (see setVoice).
+          state.aiUnavailable = true;
+          updateVoiceUI();
+          speakCurrent();
+          // No adapter at all usually means Chrome gave up on the graphics chip after a crash, and only
+          // restarting Chrome brings it back.
+          setStatus(/need WebGPU/.test(ev.errorMessage) ? 'Restart Chrome to use AI voices' : 'AI voice failed, pick it to retry');
           return;
         }
         if (++state.errors >= 3) {
@@ -986,9 +1073,7 @@
   // With a known clip duration (AI voices) time is shared out by word length plus pauses at
   // punctuation; otherwise the voice's measured characters-per-second is used.
   function startWordEstimator(item, id, duration) {
-    const words = [];
-    const re = /\S+/g;
-    for (let m; (m = re.exec(item.text));) words.push([m.index, m.index + m[0].length]);
+    const words = wordsIn(item.text);
     if (!words.length) return;
     let wordEnds; // position of each word's end, in the same units as `pos` below
     let toPos;    // elapsed seconds -> position
@@ -996,7 +1081,7 @@
       let total = 0;
       wordEnds = words.map(([s, e]) => {
         const last = item.text[e - 1];
-        total += e - s + 1 + (/[.!?]/.test(last) ? 5 : /[,;:]/.test(last) ? 3 : 0);
+        total += e - s + 1 + (/[.!?。！？؟]/.test(last) ? 5 : /[,;:，、；：،؛]/.test(last) ? 3 : 0);
         return total;
       });
       toPos = (secs) => (secs / duration) * total;
@@ -1154,9 +1239,24 @@
   }
 
   function setVoice(voiceName) {
+    // Remembered for the voice's language, along with the one picked before for its own.
+    const byName = (name) => state.voices?.find((v) => v.voiceName === name);
+    const before = byName(settings.voiceName);
+    const now = byName(voiceName);
+    const langVoices = { ...settings.langVoices };
+    if (before) langVoices[voiceLang(before)] ??= before.voiceName;
+    if (now) langVoices[voiceLang(now)] = voiceName;
+    settings.langVoices = langVoices;
     settings.voiceName = voiceName;
+    state.voicePick = voiceName;
+    if (state.aiUnavailable && voiceName.startsWith('AI: ')) {
+      // AI voices failed earlier: try again, with the engine started afresh.
+      state.aiUnavailable = false;
+      state.aiRetried = false;
+      state.aiFresh = true;
+    }
     state.readAhead = []; // prepared in the old voice
-    save({ voiceName });
+    save({ voiceName, langVoices });
     updateVoiceUI();
     if (state.playing) speakCurrent();
     else if (state.paused?.held) dropHold();
@@ -1197,7 +1297,7 @@
     const base = state.queue[idx];
     const t = base.model.text;
     let off = modelOffset(base.model, node, offset);
-    while (off > base.start && /\S/.test(t[off - 1])) off--;
+    off = wordStart(t, off, base.start);
     speakCurrent(off);
   }
 
@@ -1227,6 +1327,7 @@
       sel.removeAllRanges();
     }
     loadSections();
+    await detectLanguage();
     if (node) return startAt(node, offset, false);
     if (!state.queue.length) {
       updateUI();
@@ -1272,11 +1373,11 @@
     // Whole words: back to the start of the first, on to the end of the last.
     const t = a.item.model.text;
     let start = a.off;
-    while (start > a.item.start && /\S/.test(t[start - 1])) start--;
+    start = wordStart(t, start, a.item.start);
     if (b) {
       const tb = b.item.model.text;
       let end = b.off;
-      while (end < b.item.end && /[\p{L}\p{N}]/u.test(tb[end])) end++;
+      while (end < b.item.end && /[\p{L}\p{N}]/u.test(tb[end]) && !NO_SPACES.test(tb[end])) end++;
       state.limit = { item: b.item, end };
     } else {
       state.limit = null;
@@ -2155,7 +2256,7 @@
   function populateVoices() {
     if (!ui) return;
     const lang = pageLang();
-    const all = usableVoices();
+    const all = state.voices || []; // AI voices stay listed after a failure, so they can be picked again
     const ai = all.filter((v) => v.engine === 'ai');
     const voices = all.filter((v) => v.engine !== 'ai').sort((a, b) => a.voiceName.localeCompare(b.voiceName));
     const mine = voices.filter((v) => v.lang.toLowerCase().startsWith(lang));
@@ -2172,7 +2273,10 @@
         items.push(b);
       }
     };
-    addGroup('Natural AI voices (English)', ai, 'AI: ');
+    // AI voices by language, this page's first.
+    const langName = new Intl.DisplayNames(['en'], { type: 'language' });
+    const aiLangs = [...new Set(ai.map(voiceLang))].sort((a, b) => (b === lang) - (a === lang));
+    for (const l of aiLangs) addGroup(`Natural AI voices: ${langName.of(l)}`, ai.filter((v) => voiceLang(v) === l), 'AI: ');
     addGroup('Built-in voices: page language', mine);
     addGroup('Built-in voices: other languages', other);
     ui.voiceList.replaceChildren(...items);
@@ -2438,14 +2542,14 @@
     if (loc) {
       const t = loc.item.model.text;
       let start = loc.off;
-      while (start > loc.item.start && /\S/.test(t[start - 1])) start--;
+      start = wordStart(t, start, loc.item.start);
       const r = makeRange(loc.item.model, start, loc.item.end);
       if (r) hoverHL.add(r);
     } else {
       // Outside the article: underline from the word to the end of this piece of text.
       const d = at.node.data;
       let start = at.offset;
-      while (start > 0 && /\S/.test(d[start - 1])) start--;
+      start = wordStart(d, start, 0);
       const r = document.createRange();
       r.setStart(at.node, start);
       r.setEnd(at.node, d.length);
@@ -2699,6 +2803,7 @@
     async open(idx = 0, of = 0) {
       await ensureReady();
       loadSections();
+      await detectLanguage();
       if (!state.queue.length) return setStatus('No readable text found');
       if (of && of !== state.queue.length) idx = Math.round((idx / of) * state.queue.length);
       state.idx = Math.max(0, Math.min(idx, state.queue.length - 1));
@@ -2742,7 +2847,10 @@
         if (!sel?.rangeCount || sel.isCollapsed) break;
         const range = sel.getRangeAt(0).cloneRange();
         sel.removeAllRanges();
-        ensureReady().then(() => readSelection(range));
+        ensureReady().then(() => {
+          if (!state.sections.length) loadSections();
+          return detectLanguage();
+        }).then(() => readSelection(range));
         break;
       }
       case 'ttsEvent':

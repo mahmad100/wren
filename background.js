@@ -21,6 +21,19 @@ const AI_VOICES = [
   ['bf_emma', 'Emma (UK, female)', 'en-GB'],
   ['bm_george', 'George (UK, male)', 'en-GB'],
   ['bm_fable', 'Fable (UK, male)', 'en-GB'],
+  // Other languages: see offscreen/langs.js.
+  ['ef_dora', 'Dora (Spanish, female)', 'es-ES'],
+  ['em_alex', 'Alex (Spanish, male)', 'es-ES'],
+  ['zf_xiaobei', 'Xiaobei (Chinese, female)', 'zh-CN'],
+  ['zm_yunxi', 'Yunxi (Chinese, male)', 'zh-CN'],
+  ['zm_yunjian', 'Yunjian (Chinese, male, deep)', 'zh-CN'],
+  ['zh_chaowen', 'Chaowen (Chinese, male, quick)', 'zh-CN'],
+  ['ko_seoyeon', 'Seoyeon (Korean, female)', 'ko-KR'],
+  ['ko_minjun', 'Minjun (Korean, male)', 'ko-KR'],
+  ['ko_jihoon', 'Jihoon (Korean, male, deep)', 'ko-KR'],
+  ['fa_amir', 'Amir (Persian, male)', 'fa-IR'],
+  ['fa_ganji', 'Ganji (Persian, male, deep)', 'fa-IR'],
+  ['fa_reza', 'Reza (Persian, male, slow)', 'fa-IR'],
 ].map(([id, name, lang]) => ({ voiceName: `AI: ${name}`, aiVoice: id, lang, engine: 'ai', remote: false, eventTypes: null }));
 
 let speakingTab = null;
@@ -275,13 +288,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         chrome.tabs.sendMessage(speakingTab, { type: 'externalStop' }).catch(() => {});
       }
       speakingTab = tabId;
-      const ai =AI_VOICES.find((v) => v.voiceName === msg.voiceName);
+      const ai = AI_VOICES.find((v) => v.voiceName === msg.voiceName);
       if (ai) {
         chrome.tts.stop();
         clearTtsPause();
         activeEngine = 'ai';
         aiTarget = { tabId, frameId };
-        ensureOffscreen().then(() => chrome.runtime.sendMessage({
+        // `fresh`: the engine failed (e.g. Chrome's graphics process crashed), so start a new one.
+        const closed = msg.fresh ? chrome.offscreen.closeDocument().catch(() => {}) : Promise.resolve();
+        closed.then(ensureOffscreen).then(() => chrome.runtime.sendMessage({
           target: 'offscreen', type: 'speak', id: msg.id, text: msg.text, voice: ai.aiVoice,
           rate: msg.rate, upcoming: msg.upcoming || [],
         })).catch((err) => {
